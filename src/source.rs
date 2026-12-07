@@ -68,15 +68,6 @@ impl Source {
         Ok(true)
     }
 
-    pub fn read_byte(&mut self) -> io::Result<Option<u8>> {
-        if !self.fill()? {
-            return Ok(None);
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(Some(b))
-    }
-
     /// Read whatever is currently buffered/available (for no-metadata streams).
     pub fn read_some(&mut self, out: &mut Vec<u8>) -> io::Result<bool> {
         out.clear();

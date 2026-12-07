@@ -1,9 +1,6 @@
 //! Command-line parsing — mirrors the C streamripper's option surface 1:1.
-//
-// The full option surface is parsed up front; some fields are consumed by
-// later increments (relay, HLS, splitpoint, codeset). Allow dead_code module-
-// wide until every feature is wired, then this is removed.
-#![allow(dead_code)]
+//! A few streamripper options are accepted but change nothing here; they
+//! are reported at start (`Config::no_effect_notes`).
 
 use crate::rules::Rules;
 
@@ -74,7 +71,6 @@ pub struct Config {
     // network
     pub user_agent: String,        // -u
     pub timeout: u64,              // -m (seconds)
-    pub proxy: Option<String>,     // -p
     pub interface: Option<String>, // -I
     pub http10: bool,              // --http10
     pub ssl_verify: bool,          // --ssl-verify / --no-ssl-verify
@@ -151,7 +147,6 @@ impl Default for Config {
             no_reconnect: false,
             user_agent: "crabripper/0.1".to_string(),
             timeout: 15,
-            proxy: None,
             interface: None,
             http10: false,
             ssl_verify: true,
@@ -191,6 +186,28 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Options accepted for streamripper compatibility that change nothing
+    /// here: said once at start rather than silently ignored.
+    pub fn no_effect_notes(&self) -> Vec<&'static str> {
+        let mut notes = Vec::new();
+        if self.xs == Xs::V2 {
+            notes.push("--xs2 has no effect (the standard silence search is used)");
+        }
+        if self.xs_padding != (0, 0) {
+            notes.push("--xs-padding has no effect (tracks are cut at one point, not overlapped)");
+        }
+        if self.xs_silence_length != 0 {
+            notes.push(
+                "--xs-silence-length has no effect (the cut goes at the quietest frame \
+                 in the search window)",
+            );
+        }
+        if self.codeset_relay.is_some() {
+            notes.push("--codeset-relay has no effect (the relay always sends titles as UTF-8)");
+        }
+        notes
+    }
+
     /// One config per stream URL. Each `-a` name pairs with its URL by
     /// position; a URL without its own name reuses the first name (or the
     /// timestamped default) with `_2`, `_3`, ... added, so nothing collides.
@@ -523,7 +540,8 @@ Opts: -h             - Print this listing
       -z             - Don't scan for free ports if base port is not avail
       -p url         - (not supported: HTTP proxy)
       -o (always|never|larger|version) - When to write tracks in complete
-      -t             - Don't overwrite tracks in incomplete
+      -t             - Don't overwrite tracks in incomplete (always so here;
+                       only -T overwrites them)
       -c             - Don't auto-reconnect. Without -c, a drop splits the -a
                        file: X.mp3 -> X_c1.mp3, then X_c2.mp3, X_c3.mp3, ...
                        (HLS: where segments are lost)
@@ -554,10 +572,11 @@ ID3 opts (mp3/aac):
       -i                      - Don't add any ID3 tags
       --with-id3v1            - Add ID3V1 tags
       --without-id3v2         - Don't add ID3V2 tags
-Splitpoint opts (mp3):
-      --xs-none / --xs2
-      --xs-offset=num  --xs-padding=num:num
-      --xs-search-window=num:num  --xs-silence-length=num
+Splitpoint opts (mp3/aac): cut at the quietest frame near the title change
+      --xs-none                   - Cut exactly at the title change
+      --xs-offset=ms              - Move the search window (ms, may be negative)
+      --xs-search-window=ms:ms    - Search this far before:after (default 1500:1500)
+      --xs2, --xs-padding=num:num, --xs-silence-length=num - accepted, no effect
 Codeset opts:
       --codeset-filesys= / --codeset-id3= / --codeset-metadata= / --codeset-relay=
 crabripper extensions:

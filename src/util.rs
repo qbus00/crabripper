@@ -1,7 +1,7 @@
 //! Small shared, dependency-free helpers.
 
 use std::cell::RefCell;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 thread_local! {
     /// Per-thread console prefix (`[1] `, `[2] `...) when several streams
@@ -93,6 +93,72 @@ pub fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// A gap length: `12s`, `3m05s`, `1h02m03s`.
+pub fn fmt_dur(d: Duration) -> String {
+    let s = d.as_secs();
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s:02}s"),
+        (h, m, s) => format!("{h}h{m:02}m{s:02}s"),
+    }
+}
+
+/// While it keeps failing, remind every this often that it still is.
+const RETRY_REMINDER: Duration = Duration::from_secs(300);
+
+/// Logs a run of failed connection attempts without flooding the console:
+/// the first failure, any failure with a different cause, and a reminder
+/// every few minutes while it keeps failing.
+pub struct RetryLog {
+    what: &'static str,
+    since: Instant,
+    attempts: u32,
+    last: String,
+    printed: Instant,
+}
+
+impl RetryLog {
+    /// `what` names the failing step, e.g. "reconnect failed".
+    pub fn new(what: &'static str) -> Self {
+        let now = Instant::now();
+        RetryLog {
+            what,
+            since: now,
+            attempts: 0,
+            last: String::new(),
+            printed: now,
+        }
+    }
+
+    /// Note one failed attempt; returns whether it was printed.
+    pub fn fail(&mut self, err: &str) -> bool {
+        self.attempts += 1;
+        let print =
+            self.attempts == 1 || err != self.last || self.printed.elapsed() >= RETRY_REMINDER;
+        if print {
+            if self.attempts == 1 {
+                crate::elog!("  ! {}: {}; retrying ...", self.what, printable(err));
+            } else {
+                crate::elog!(
+                    "  ! {} (for {}, {} attempts): {}; still retrying ...",
+                    self.what,
+                    fmt_dur(self.since.elapsed()),
+                    self.attempts,
+                    printable(err)
+                );
+            }
+            self.printed = Instant::now();
+        }
+        self.last = err.to_string();
+        print
+    }
+
+    /// How long it has been failing.
+    pub fn down_for(&self) -> Duration {
+        self.since.elapsed()
+    }
+}
+
 /// UTC timestamp `YYYY-MM-DD_HHMMSS` from the system clock.
 pub fn now_stamp() -> String {
     let secs = SystemTime::now()
@@ -147,6 +213,30 @@ mod tests {
     #[test]
     fn printable_strips_escapes() {
         assert_eq!(printable("x\x1b]0;pwn\x07y\r\nz"), "x?]0;pwn?y??z");
+    }
+
+    #[test]
+    fn retry_log_prints_only_news() {
+        let mut log = RetryLog::new("test");
+        assert!(log.fail("refused")); // first failure
+        assert!(!log.fail("refused")); // same cause again: quiet
+        assert!(!log.fail("refused"));
+        assert!(log.fail("timed out")); // a different cause
+        assert!(!log.fail("timed out"));
+        assert_eq!(log.attempts, 5);
+        // minutes later, still failing: a reminder (skipped on a clock that
+        // cannot go back that far, e.g. just after boot)
+        if let Some(earlier) = Instant::now().checked_sub(RETRY_REMINDER) {
+            log.printed = earlier;
+            assert!(log.fail("timed out"));
+        }
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_dur(Duration::from_secs(12)), "12s");
+        assert_eq!(fmt_dur(Duration::from_secs(185)), "3m05s");
+        assert_eq!(fmt_dur(Duration::from_secs(3723)), "1h02m03s");
     }
 
     #[test]

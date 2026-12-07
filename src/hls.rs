@@ -1,6 +1,8 @@
 //! HLS (`.m3u8`) recording: follow a master playlist to a variant, then poll the
 //! media playlist and concatenate each new segment into one output file until the
-//! time limit or `#EXT-X-ENDLIST`. AES-128 encrypted segments are decrypted.
+//! time limit or `#EXT-X-ENDLIST`. AES-128 encrypted segments are decrypted, and
+//! fMP4 playlists get their initialization section (`#EXT-X-MAP`) at the start
+//! of every output part.
 //!
 //! Everything here comes from the server, so downloads are size/time bounded,
 //! the poll interval is clamped, and transient fetch failures are retried
@@ -9,11 +11,12 @@
 use crate::cli::{Config, HlsVariant};
 use crate::conn;
 use crate::http::{self, Limits};
-use crate::recorder::{file_name, part_path, refuse_symlink};
-use crate::util::{now_stamp, printable, sanitize};
+use crate::recorder::{file_name, name_first_part, part_path, refuse_symlink};
+use crate::url;
+use crate::util::{fmt_dur, now_stamp, printable, sanitize, RetryLog};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,8 +32,16 @@ const SEGMENT: Limits = Limits {
     max_bytes: 16 * 1024 * 1024,
     max_time: Duration::from_secs(120),
 };
+/// fMP4 initialization section (`#EXT-X-MAP`): codec setup, a few KB.
+const INIT: Limits = Limits {
+    max_bytes: 1024 * 1024,
+    max_time: Duration::from_secs(30),
+};
 /// Longest wait between playlist polls, whatever TARGETDURATION says.
 const MAX_POLL: u64 = 30;
+
+/// An initialization section: where it came from, and its bytes.
+type Init = (String, Vec<u8>);
 
 pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), String> {
     let say = |m: &str| {
@@ -49,7 +60,7 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
     }
     let media_url = if text.contains("#EXT-X-STREAM-INF") {
         let v = pick_variant(&text, &cfg.hls_variant).ok_or("no variant in master playlist")?;
-        let resolved = resolve_url(&first.url, &v);
+        let resolved = url::join(&first.url, &v);
         say(&format!("HLS master -> variant: {}", printable(&resolved)));
         resolved
     } else {
@@ -58,7 +69,7 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
 
     // Output: a single file (overwritten, but never through a symlink).
     let outdir = PathBuf::from(cfg.output_dir.clone().unwrap_or_else(|| ".".to_string()));
-    fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
     let name = match &cfg.single_file_name {
         Some(n) => n.clone(),
         None => format!("hls_{}.ts", now_stamp()),
@@ -75,7 +86,12 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
     ));
     let mut out = Output::create(path)?;
 
-    let expired = || deadline.is_some_and(|d| Instant::now() >= d) || conn::stop_requested();
+    let max_bytes = cfg.max_megabytes.map(|m| m.saturating_mul(1024 * 1024));
+    let expired = |total: u64| {
+        deadline.is_some_and(|d| Instant::now() >= d)
+            || conn::stop_requested()
+            || max_bytes.is_some_and(|mb| total >= mb)
+    };
     // Sleep `secs`, but never past the deadline.
     let nap = |secs: u64| {
         let mut d = Duration::from_secs(secs.clamp(1, MAX_POLL));
@@ -91,63 +107,78 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
     let mut nsegs: u64 = 0;
     let mut skipped: u64 = 0;
     let mut last_seq: Option<u64> = None; // media sequence of the last segment written
+    let mut down: Option<RetryLog> = None; // the playlist is failing
 
     loop {
-        if expired() {
+        if expired(total) {
             break;
         }
         let (mptext, base) = match http::fetch(&media_url, cfg, PLAYLIST) {
             Ok(mp) => (String::from_utf8_lossy(&mp.body).to_string(), mp.url),
             Err(e) => {
-                if expired() {
+                if expired(total) {
                     break;
                 }
                 // A blip on the playlist must not end a scheduled recording.
-                say(&format!("  ! HLS playlist fetch failed ({e}); retrying"));
+                down.get_or_insert_with(|| RetryLog::new("HLS playlist fetch failed"))
+                    .fail(&e);
                 nap(2);
                 continue;
             }
         };
+        if let Some(d) = down.take() {
+            crate::elog!("  ! HLS playlist back after {}", fmt_dur(d.down_for()));
+        }
         let target = parse_target_duration(&mptext).unwrap_or(3);
         let entries = parse_media(&mptext)?; // unsupported METHOD: cannot record at all
-        let current: HashSet<String> = entries.iter().map(|e| resolve_url(&base, &e.url)).collect();
+        let current: HashSet<String> = entries.iter().map(|e| url::join(&base, &e.url)).collect();
         let current_keys: HashSet<String> = entries
             .iter()
-            .filter_map(|e| e.key.as_ref().map(|k| resolve_url(&base, &k.uri)))
+            .flat_map(|e| [e.key.as_ref(), e.map.as_ref().and_then(|m| m.key.as_ref())])
+            .flatten()
+            .map(|k| url::join(&base, &k.uri))
             .collect();
 
         let mut got_new = false;
         for entry in entries {
-            if expired() {
+            if expired(total) {
                 break;
             }
-            let segurl = resolve_url(&base, &entry.url);
+            let segurl = url::join(&base, &entry.url);
             if !seen.insert(segurl.clone()) {
                 continue;
             }
+            // fMP4: a new initialization section is fetched when it changes.
+            let want_init = entry.map.as_ref().map(|m| url::join(&base, &m.uri));
+            let init_changed = want_init.as_deref() != out.init_url();
             // Any per-segment problem (fetch, key, decryption) loses that
             // segment only, never the recording.
-            let seg = fetch_retry(&segurl, cfg, SEGMENT).and_then(|data| match &entry.key {
-                None => Ok(data),
-                Some(k) => {
-                    let key_url = resolve_url(&base, &k.uri);
-                    let key = match key_cache.get(&key_url) {
-                        Some(k) => *k,
-                        None => {
-                            let key = fetch_key(&key_url, &base, cfg)?;
-                            key_cache.insert(key_url, key);
-                            key
-                        }
-                    };
-                    let iv = k.iv.unwrap_or_else(|| iv_from_seq(entry.seq));
-                    aes128_cbc_decrypt(&key, &iv, &data)
-                        .ok_or_else(|| "AES-128 decryption failed".to_string())
-                }
+            let fetched = fetch_media(
+                &segurl,
+                entry.key.as_ref(),
+                entry.seq,
+                &base,
+                cfg,
+                &mut key_cache,
+                SEGMENT,
+            )
+            .and_then(|seg| {
+                let init = match (&entry.map, want_init) {
+                    (Some(m), Some(u)) if init_changed => {
+                        let key = m.key.as_ref();
+                        let bytes =
+                            fetch_media(&u, key, entry.seq, &base, cfg, &mut key_cache, INIT)
+                                .map_err(|e| format!("initialization section: {e}"))?;
+                        Some((u, bytes))
+                    }
+                    _ => None,
+                };
+                Ok((seg, init))
             });
-            let seg = match seg {
-                Ok(seg) => seg,
+            let (seg, init) = match fetched {
+                Ok(f) => f,
                 Err(e) => {
-                    if expired() {
+                    if expired(total) {
                         break;
                     }
                     say(&format!("  ! HLS segment skipped ({})", printable(&e)));
@@ -155,6 +186,9 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
                     continue;
                 }
             };
+            if init_changed {
+                out.init = init;
+            }
             // Segments missing before this one (skipped, or gone from the
             // playlist before we got them — a long outage) or a restarted
             // sequence: the audio has a hole, so continue in the next part.
@@ -164,10 +198,14 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
                 } else {
                     "HLS media sequence restarted".to_string()
                 };
-                out.split(&why)?;
+                if !out.split(&why)? && init_changed {
+                    out.write_init()?;
+                }
+            } else if init_changed {
+                out.restart_with_init()?;
             }
             last_seq = Some(entry.seq);
-            out.file.write_all(&seg).map_err(|e| e.to_string())?;
+            out.write(&seg)?;
             total += seg.len() as u64;
             nsegs += 1;
             got_new = true;
@@ -181,7 +219,7 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
             say("HLS: #EXT-X-ENDLIST (VOD end)");
             break;
         }
-        if expired() {
+        if expired(total) {
             break;
         }
         nap(if got_new { 1 } else { target });
@@ -203,12 +241,19 @@ pub fn rip(url: &str, cfg: &Config, deadline: Option<Instant>) -> Result<(), Str
 
 /// The output file. A hole in the audio splits it like a dropped Icecast
 /// stream: `X.aac` becomes `X_c1.aac` and recording goes on in `X_c2.aac`
-/// (then `_c3`...). Never written through a symlink.
+/// (then `_c3`...). Never written through a symlink. With fMP4 segments every
+/// part starts with the initialization section, so each one plays on its own.
 struct Output {
     base: PathBuf,
     path: PathBuf,
     file: File,
-    part: u32, // 0 until the first split
+    part: u32,  // 0 until the first split
+    media: u64, // segment bytes in the current part
+    init: Option<Init>,
+}
+
+fn io_err(e: std::io::Error) -> String {
+    e.to_string()
 }
 
 impl Output {
@@ -219,38 +264,112 @@ impl Output {
             path,
             file,
             part: 0,
+            media: 0,
+            init: None,
         })
     }
 
     fn open(path: &Path) -> Result<File, String> {
-        refuse_symlink(path).map_err(|e| e.to_string())?;
-        File::create(path).map_err(|e| e.to_string())
+        refuse_symlink(path).map_err(io_err)?;
+        File::create(path).map_err(io_err)
     }
 
-    fn split(&mut self, why: &str) -> Result<(), String> {
-        self.file.flush().map_err(|e| e.to_string())?;
-        let first_split = self.part == 0;
-        self.part = if first_split { 2 } else { self.part + 1 };
-        let next = part_path(&self.base, self.part);
-        // Open the next part and close the current one before renaming it:
-        // Windows cannot rename an open file.
-        drop(std::mem::replace(&mut self.file, Self::open(&next)?));
+    fn init_url(&self) -> Option<&str> {
+        self.init.as_ref().map(|(u, _)| u.as_str())
+    }
+
+    fn write(&mut self, seg: &[u8]) -> Result<(), String> {
+        self.file.write_all(seg).map_err(io_err)?;
+        self.media += seg.len() as u64;
+        Ok(())
+    }
+
+    fn write_init(&mut self) -> Result<(), String> {
+        match &self.init {
+            Some((_, bytes)) => self.file.write_all(bytes).map_err(io_err),
+            None => Ok(()),
+        }
+    }
+
+    /// The initialization section changed: a part holding no segments yet
+    /// starts over with it; otherwise the new one starts a new part.
+    fn restart_with_init(&mut self) -> Result<(), String> {
+        if self.media == 0 {
+            self.file.set_len(0).map_err(io_err)?;
+            self.file.seek(SeekFrom::Start(0)).map_err(io_err)?;
+            return self.write_init();
+        }
+        if !self.split("HLS initialization section changed")? {
+            self.write_init()?; // no new part: keep what follows decodable
+        }
+        Ok(())
+    }
+
+    /// Continue in the next part; returns false if it could not be created
+    /// (recording then goes on in the current one). Only a failing write is
+    /// an error: trouble with the part files never ends the recording.
+    fn split(&mut self, why: &str) -> Result<bool, String> {
+        self.file.flush().map_err(io_err)?;
+        let part = if self.part == 0 { 2 } else { self.part + 1 };
+        let next = part_path(&self.base, part);
+        let file = match Self::open(&next) {
+            Ok(f) => f,
+            Err(e) => {
+                crate::elog!(
+                    "  ! {why}, but cannot create {} ({e}); continuing in {}",
+                    file_name(&next),
+                    file_name(&self.path)
+                );
+                return Ok(false);
+            }
+        };
+        // Close the current part before renaming it: Windows cannot rename
+        // an open file.
+        drop(std::mem::replace(&mut self.file, file));
         let cur = std::mem::replace(&mut self.path, next);
-        let done = if first_split {
-            let first = part_path(&self.base, 1);
-            refuse_symlink(&first).map_err(|e| e.to_string())?;
-            fs::rename(&cur, &first).map_err(|e| e.to_string())?;
-            first
+        let done = if self.part == 0 {
+            name_first_part(cur, &self.base)
         } else {
             cur
         };
+        self.part = part;
+        self.media = 0;
         crate::elog!(
             "  ! {why}: {} -> continuing in {}",
             file_name(&done),
             file_name(&self.path)
         );
-        Ok(())
+        self.write_init()?;
+        Ok(true)
     }
+}
+
+/// Fetch a segment or initialization section, decrypting it if a key
+/// applies (keys are cached by URL in `keys`).
+fn fetch_media(
+    url: &str,
+    key: Option<&KeyInfo>,
+    seq: u64,
+    playlist: &str,
+    cfg: &Config,
+    keys: &mut HashMap<String, [u8; 16]>,
+    limits: Limits,
+) -> Result<Vec<u8>, String> {
+    let data = fetch_retry(url, cfg, limits)?;
+    let Some(k) = key else {
+        return Ok(data);
+    };
+    let key_url = url::join(playlist, &k.uri);
+    let key = match keys.get(&key_url) {
+        Some(key) => *key,
+        None => {
+            let key = fetch_key(&key_url, playlist, cfg)?;
+            keys.insert(key_url, key);
+            key
+        }
+    };
+    let iv = k.iv.unwrap_or_else(|| iv_from_seq(seq));
+    aes128_cbc_decrypt(&key, &iv, &data).ok_or_else(|| "AES-128 decryption failed".to_string())
 }
 
 /// Fetch a 16-byte AES key. With certificate checks on, a key referenced from
@@ -274,14 +393,23 @@ struct KeyInfo {
     iv: Option<[u8; 16]>,
 }
 
+/// `#EXT-X-MAP`: the initialization section fMP4 segments need.
+#[derive(Clone)]
+struct MapInfo {
+    uri: String,
+    key: Option<KeyInfo>, // the key in force where it was declared
+}
+
 struct SegEntry {
     url: String,
     seq: u64,
     key: Option<KeyInfo>,
+    map: Option<MapInfo>,
 }
 
-/// Parse a media playlist into segments, tracking media sequence and the active
-/// `#EXT-X-KEY`. Errors on encryption schemes we can't handle (SAMPLE-AES, etc.).
+/// Parse a media playlist into segments, tracking media sequence, the active
+/// `#EXT-X-KEY` and `#EXT-X-MAP`. Errors on what we can't handle (SAMPLE-AES
+/// encryption, an initialization section given as a byte range).
 fn parse_media(mp: &str) -> Result<Vec<SegEntry>, String> {
     let mut seq = mp
         .lines()
@@ -292,6 +420,7 @@ fn parse_media(mp: &str) -> Result<Vec<SegEntry>, String> {
         })
         .unwrap_or(0);
     let mut key: Option<KeyInfo> = None;
+    let mut map: Option<MapInfo> = None;
     let mut out = Vec::new();
 
     for line in mp.lines() {
@@ -309,11 +438,21 @@ fn parse_media(mp: &str) -> Result<Vec<SegEntry>, String> {
                     return Err(format!("HLS encryption METHOD={other} is not supported"));
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            let attrs = parse_attrs(rest);
+            if attrs.contains_key("BYTERANGE") {
+                return Err("HLS #EXT-X-MAP with BYTERANGE is not supported".to_string());
+            }
+            map = attrs.get("URI").map(|uri| MapInfo {
+                uri: uri.clone(),
+                key: key.clone(),
+            });
         } else if !line.is_empty() && !line.starts_with('#') {
             out.push(SegEntry {
                 url: line.to_string(),
                 seq,
                 key: key.clone(),
+                map: map.clone(),
             });
             seq = seq.wrapping_add(1);
         }
@@ -459,44 +598,50 @@ fn pick_variant(master: &str, want: &HlsVariant) -> Option<String> {
     chosen.map(|(_, uri)| uri.clone())
 }
 
-/// Resolve a playlist-relative URI against the playlist's URL.
-fn resolve_url(base: &str, rel: &str) -> String {
-    if rel.starts_with("http://") || rel.starts_with("https://") {
-        return rel.to_string();
-    }
-    let (prefix, path) = match base.find("://") {
-        Some(i) => {
-            let after = &base[i + 3..];
-            match after.find('/') {
-                Some(j) => (&base[..i + 3 + j], &after[j..]),
-                None => (base, "/"),
-            }
-        }
-        None => (base, "/"),
-    };
-    // drop any query string from the base path when taking its directory
-    let path = path.split('?').next().unwrap_or(path);
-    if let Some(r) = rel.strip_prefix('/') {
-        format!("{prefix}/{r}")
-    } else {
-        let dir = match path.rfind('/') {
-            Some(k) => &path[..=k],
-            None => "/",
-        };
-        format!("{prefix}{dir}{rel}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resolve() {
-        let b = "https://h.com/a/b/playlist.m3u8?x=1";
-        assert_eq!(resolve_url(b, "seg1.ts"), "https://h.com/a/b/seg1.ts");
-        assert_eq!(resolve_url(b, "/x/seg.ts"), "https://h.com/x/seg.ts");
-        assert_eq!(resolve_url(b, "https://c/z.ts"), "https://c/z.ts");
+    fn map_applies_to_following_segments() {
+        let mp = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+                  #EXTINF:2,\na.m4s\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:2,\nb.m4s\n";
+        let e = parse_media(mp).unwrap();
+        let maps: Vec<_> = e
+            .iter()
+            .map(|s| s.map.as_ref().unwrap().uri.as_str())
+            .collect();
+        assert_eq!(maps, ["init.mp4", "init2.mp4"]);
+        assert_eq!((e[0].seq, e[1].seq), (5, 6));
+        assert!(parse_media("#EXTINF:2,\nplain.ts\n").unwrap()[0]
+            .map
+            .is_none());
+        assert!(parse_media("#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"9@0\"\nx.m4s\n").is_err());
+    }
+
+    #[test]
+    fn every_part_starts_with_the_init_section() {
+        let dir = std::env::temp_dir().join(format!("crab_hls_init_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut out = Output::create(dir.join("x.mp4")).unwrap();
+        let init = |u: &str, b: &[u8]| Some((u.to_string(), b.to_vec()));
+        out.init = init("i0", b"OLD");
+        out.restart_with_init().unwrap();
+        out.init = init("i1", b"INIT1"); // changed before any segment: replaces it
+        out.restart_with_init().unwrap();
+        out.write(b"seg1").unwrap();
+        assert!(out.split("gap").unwrap());
+        out.write(b"seg2").unwrap();
+        out.init = init("i2", b"INIT2"); // changed mid-part: a new part
+        out.restart_with_init().unwrap();
+        out.write(b"seg3").unwrap();
+        out.file.flush().unwrap();
+        let read = |n: &str| std::fs::read(dir.join(n)).unwrap();
+        assert_eq!(read("x_c1.mp4"), b"INIT1seg1");
+        assert_eq!(read("x_c2.mp4"), b"INIT1seg2");
+        assert_eq!(read("x_c3.mp4"), b"INIT2seg3");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

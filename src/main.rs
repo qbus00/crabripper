@@ -26,8 +26,17 @@ mod util;
 mod wav;
 
 use cli::{Config, Parsed};
+use source::Source;
+use std::io;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
-use util::printable;
+use util::{printable, RetryLog};
+
+/// Longest wait between attempts while a stream is down at the start: every
+/// second waited after it comes back up is missing from the recording.
+const START_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Wait before each attempt to reconnect after a drop.
+const RECONNECT_WAIT: Duration = Duration::from_secs(2);
 
 fn main() {
     let parsed = match cli::parse(std::env::args().collect::<Vec<_>>()) {
@@ -41,6 +50,11 @@ fn main() {
         Parsed::Run(c) => c,
         Parsed::Exit(code) => std::process::exit(code),
     };
+    if !cfg.quiet {
+        for note in cfg.no_effect_notes() {
+            eprintln!("note: {note}");
+        }
+    }
 
     // The -l clock starts now (connecting counts), and arms the watchdog that
     // cuts every socket once the run time is over — shared by all streams.
@@ -168,10 +182,6 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
             cfg.ssl_verify
         );
     }
-    if cfg.codeset_relay.is_some() {
-        // The relay re-sends titles as UTF-8 text; nothing to transcode.
-        say("note: --codeset-relay has no effect (the relay carries no metadata)");
-    }
 
     say(&format!("Connecting to {} ...", printable(&cfg.url)));
     // A malformed URL can never work: fail at once rather than retrying it.
@@ -180,8 +190,9 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
     // until it comes up or the time is over — a scheduled recording should
     // catch the rest of the show, not give up. Without -l (or with -c) the
     // first failure is final, as in streamripper.
-    let mut wait = Duration::from_secs(2);
+    let mut wait = Duration::from_secs(1);
     let mut last_err: Option<String> = None; // the real cause, for the final message
+    let mut retries = RetryLog::new("cannot start");
     let (body, info) = loop {
         match http::open_stream(&cfg.url, cfg) {
             Ok(opened) => break opened,
@@ -199,14 +210,10 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
                 let Some(left) = left.filter(|_| !cfg.no_reconnect) else {
                     return Err(e);
                 };
-                elog!(
-                    "  ! cannot start: {}; retrying in {}s ...",
-                    printable(&e),
-                    wait.as_secs()
-                );
+                retries.fail(&e);
                 last_err = Some(e);
+                wait = (wait * 2).min(START_RETRY_MAX);
                 conn::sleep(wait.min(left));
-                wait = (wait * 2).min(Duration::from_secs(30));
             }
         }
     };
@@ -242,41 +249,11 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
     }
     say(&format!("metadata interval: {}", info.metaint));
 
-    // Optional relay server.
-    let relay = if let Some(port) = cfg.relay_port {
-        let ip = cfg.relay_ip.clone().unwrap_or_default();
-        match relay::Relay::start(
-            &ip,
-            port,
-            !cfg.no_port_scan,
-            cfg.max_relay,
-            info.name.clone(),
-            info.content_type.clone(),
-        ) {
-            Ok(r) => {
-                let host = if ip.is_empty() || ip == "0.0.0.0" {
-                    "127.0.0.1"
-                } else {
-                    &ip
-                };
-                say(&format!("relay: http://{host}:{}", r.port));
-                if let Some(pl) = &cfg.relay_playlist {
-                    let _ = std::fs::write(pl, format!("http://{host}:{}\n", r.port));
-                }
-                Some(r)
-            }
-            Err(e) => {
-                elog!("  ! relay disabled: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let relay = start_relay(cfg, &info);
 
     // FLAC/Ogg specifics: native FLAC -> .flac; FLAC carried in Ogg -> .oga
     // (detected by sniffing the first bytes). FLAC is captured whole (never split).
-    let mut src = source::Source::new(body);
+    let mut src = Source::new(body);
     let mut ext = info.ext.clone();
     let mut no_split = ext == "flac";
     if ext == "ogg" && has_flac(src.peek(64).unwrap_or_default()) {
@@ -285,9 +262,8 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
         say("Ogg stream carries FLAC -> .oga (captured whole)");
     }
 
-    let mut rec =
-        recorder::Recorder::new(cfg, &info.name, &ext, info.bitrate.unwrap_or(128), no_split)
-            .map_err(|e| e.to_string())?;
+    let rec = recorder::Recorder::new(cfg, &info.name, &ext, info.bitrate.unwrap_or(128), no_split)
+        .map_err(|e| e.to_string())?;
     // The stream was down when the recording was due to start: note how much
     // of the beginning is missing.
     if let Some(why) = &last_err {
@@ -303,55 +279,32 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
         }
         None => None,
     };
-    let ext_rx = external.as_ref().map(|x| &x.rx);
 
-    let max_bytes = cfg.max_megabytes.map(|m| m.saturating_mul(1024 * 1024));
-    let expired = |total: u64| {
-        deadline.is_some_and(|d| Instant::now() >= d)
-            || conn::stop_requested()
-            || max_bytes.is_some_and(|mb| total >= mb)
+    let mut rip = Rip {
+        cfg,
+        rec,
+        relay,
+        ext_meta: external.as_ref().map(|x| &x.rx),
+        total: 0,
+        deadline,
+        max_bytes: cfg.max_megabytes.map(|m| m.saturating_mul(1024 * 1024)),
     };
-
-    let mut total: u64 = 0;
-    // The first connection is already open; on a drop, reconnect and continue the
-    // same recording — unless -c (no_reconnect) or the time/size limit is reached.
+    // The first connection is already open; on a drop, reconnect and continue
+    // the same recording — unless -c (no_reconnect) or the time/size limit is
+    // reached.
     let mut next = Some((src, info.metaint));
-    loop {
-        let (mut src, metaint) = match next.take() {
-            Some(cl) => cl,
-            None => {
-                if cfg.no_reconnect || expired(total) {
-                    break;
-                }
-                say("stream dropped — reconnecting in 2s ...");
-                conn::sleep(Duration::from_secs(2));
-                match http::open_stream(&cfg.url, cfg) {
-                    // The new connection may use a different metadata interval.
-                    Ok((b, i)) => {
-                        rec.mark_resume().map_err(|e| e.to_string())?;
-                        (source::Source::new(b), i.metaint)
-                    }
-                    Err(e) => {
-                        elog!("  ! reconnect failed: {}", printable(&e));
-                        continue;
-                    }
-                }
+    while let Some((mut src, metaint)) = next.take() {
+        next = match rip.connection(&mut src, metaint, &ext)? {
+            StopReason::Done => None,
+            StopReason::Disconnected(_) if cfg.no_reconnect || rip.expired() => None,
+            StopReason::Disconnected(why) => {
+                drop(src);
+                rip.reconnect(&why)?
             }
         };
-        match rip_stream(
-            cfg, metaint, &ext, &mut rec, &relay, &mut total, &expired, &mut src, ext_rx,
-        )? {
-            StopReason::Done => break,
-            StopReason::Disconnected(why) => {
-                if cfg.no_reconnect || expired(total) {
-                    break;
-                }
-                rec.mark_drop(&why);
-            }
-        }
     }
 
-    rec.finish().map_err(|e| e.to_string())?;
+    let total = rip.finish()?;
     drop(external);
     say(&format!(
         "done ({:.0}s, {} KB).",
@@ -361,159 +314,260 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
     Ok(())
 }
 
+/// The optional relay server (-r); a relay that cannot start is reported and
+/// skipped, never worth losing the recording over.
+fn start_relay(cfg: &Config, info: &http::StreamInfo) -> Option<relay::Relay> {
+    let port = cfg.relay_port?;
+    let ip = cfg.relay_ip.clone().unwrap_or_default();
+    match relay::Relay::start(
+        &ip,
+        port,
+        !cfg.no_port_scan,
+        cfg.max_relay,
+        info.name.clone(),
+        info.content_type.clone(),
+    ) {
+        Ok(r) => {
+            let host = if ip.is_empty() || ip == "0.0.0.0" {
+                "127.0.0.1"
+            } else {
+                &ip
+            };
+            if !cfg.quiet {
+                elog!("relay: http://{host}:{}", r.port);
+            }
+            if let Some(pl) = &cfg.relay_playlist {
+                let _ = std::fs::write(pl, format!("http://{host}:{}\n", r.port));
+            }
+            Some(r)
+        }
+        Err(e) => {
+            elog!("  ! relay disabled: {e}");
+            None
+        }
+    }
+}
+
 enum StopReason {
-    Done,                 // -l / -M reached — stop for good
+    Done,                 // -l / -M reached, or a stop signal — stop for good
     Disconnected(String), // stream ended, dropped or errored (why) — reconnect unless -c
 }
 
 const ENDED: &str = "stream ended by the server";
 
-/// One connection's worth of ripping. Returns why it stopped. Network errors
-/// end the connection (and trigger a reconnect); only local errors (disk) are
-/// fatal.
-#[allow(clippy::too_many_arguments)]
-fn rip_stream(
-    cfg: &Config,
-    metaint: usize,
-    ext: &str,
-    rec: &mut recorder::Recorder,
-    relay: &Option<relay::Relay>,
-    total: &mut u64,
-    expired: &dyn Fn(u64) -> bool,
-    src: &mut source::Source,
-    ext_meta: Option<&std::sync::mpsc::Receiver<String>>,
-) -> Result<StopReason, String> {
-    let say = |m: &str| {
-        if !cfg.quiet {
+/// One stream's recording, across however many connections it takes: what
+/// the ripping loops share. Network errors end a connection (and trigger a
+/// reconnect); only local errors (disk) are fatal.
+struct Rip<'a> {
+    cfg: &'a Config,
+    rec: recorder::Recorder,
+    relay: Option<relay::Relay>,
+    /// Titles from the -E command; when set, ICY titles are ignored.
+    ext_meta: Option<&'a Receiver<String>>,
+    /// Audio bytes received so far (for -M).
+    total: u64,
+    deadline: Option<Instant>,
+    max_bytes: Option<u64>,
+}
+
+impl Rip<'_> {
+    fn say(&self, m: &str) {
+        if !self.cfg.quiet {
             elog!("{m}");
         }
-    };
-    // A read failure (reset, timeout, TLS close) is a disconnect, not the end —
-    // unless the run time is up (the watchdog closes sockets at the deadline).
-    let lost = |e: std::io::Error, total: u64| {
-        if expired(total) {
-            return StopReason::Done;
-        }
-        let why = format!("connection error: {}", printable(&e.to_string()));
-        say(&format!("  ! {why}"));
-        StopReason::Disconnected(why)
-    };
-    let mut audio = Vec::new();
+    }
 
-    if ext == "ogg" {
-        say("(ogg — splitting on logical-stream boundaries)");
+    /// Is the run over (-l, -M, or a stop signal)?
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+            || conn::stop_requested()
+            || self.max_bytes.is_some_and(|mb| self.total >= mb)
+    }
+
+    /// Why this connection is over, if it is: `Ok(true)` means data arrived.
+    /// A read failure (reset, timeout, TLS close) is a disconnect, not the
+    /// end — unless the run is over (the watchdog closes sockets at the
+    /// deadline).
+    fn stopped(&self, read: io::Result<bool>) -> Option<StopReason> {
+        match read {
+            Ok(true) => None,
+            Ok(false) => Some(StopReason::Disconnected(ENDED.into())),
+            Err(_) if self.expired() => Some(StopReason::Done),
+            Err(e) => {
+                let why = format!("connection error: {}", printable(&e.to_string()));
+                self.say(&format!("  ! {why}"));
+                Some(StopReason::Disconnected(why))
+            }
+        }
+    }
+
+    /// Record (and relay) a piece of audio.
+    fn audio(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.total += data.len() as u64;
+        self.rec.write_audio(data).map_err(|e| e.to_string())?;
+        if let Some(r) = &self.relay {
+            r.broadcast(data);
+        }
+        Ok(())
+    }
+
+    /// A track title. `always`: start a new track even when the title repeats
+    /// (Ogg: every logical stream is a new track).
+    fn title(&mut self, title: &str, always: bool) -> Result<(), String> {
+        if let Some(r) = &self.relay {
+            r.set_title(title);
+        }
+        let done = if always {
+            self.rec.roll_track(title)
+        } else {
+            self.rec.on_title(title)
+        };
+        done.map_err(|e| e.to_string())
+    }
+
+    /// Apply any pending titles from the external metadata command (-E).
+    fn drain_external(&mut self) -> Result<(), String> {
+        let Some(rx) = self.ext_meta else {
+            return Ok(());
+        };
+        while let Ok(t) = rx.try_recv() {
+            let t = self.cfg.rules.apply(&t);
+            if !t.is_empty() {
+                self.title(&t, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One connection's worth of ripping. Returns why it stopped.
+    fn connection(
+        &mut self,
+        src: &mut Source,
+        metaint: usize,
+        ext: &str,
+    ) -> Result<StopReason, String> {
+        if ext == "ogg" {
+            self.ogg(src)
+        } else if metaint > 0 {
+            self.icy(src, metaint)
+        } else {
+            self.plain(src)
+        }
+    }
+
+    /// Ogg: split on logical-stream boundaries, titles from the stream itself.
+    fn ogg(&mut self, src: &mut Source) -> Result<StopReason, String> {
+        self.say("(ogg — splitting on logical-stream boundaries)");
         let mut splitter = ogg::OggSplitter::new();
+        let mut buf = Vec::new();
         loop {
-            if expired(*total) {
+            if self.expired() {
                 return Ok(StopReason::Done);
             }
-            match src.read_some(&mut audio) {
-                Ok(true) => {}
-                Ok(false) => return Ok(StopReason::Disconnected(ENDED.into())),
-                Err(e) => return Ok(lost(e, *total)),
+            if let Some(stop) = self.stopped(src.read_some(&mut buf)) {
+                return Ok(stop);
             }
-            *total += audio.len() as u64;
-            for ev in splitter.push(&audio) {
-                if let Some(title) = ev.title {
-                    if let Some(r) = relay {
-                        r.set_title(&title);
-                    }
-                    rec.roll_track(&title).map_err(|e| e.to_string())?;
+            for ev in splitter.push(&buf) {
+                if let Some(title) = &ev.title {
+                    self.title(title, true)?;
                 }
-                rec.write_audio(&ev.bytes).map_err(|e| e.to_string())?;
-                if let Some(r) = relay {
-                    r.broadcast(&ev.bytes);
-                }
+                self.audio(&ev.bytes)?;
             }
         }
-    } else if metaint > 0 {
-        let mut meta = Vec::new();
+    }
+
+    /// ICY: `metaint` audio bytes, then a metadata block, repeated.
+    fn icy(&mut self, src: &mut Source, metaint: usize) -> Result<StopReason, String> {
+        let (mut audio, mut meta) = (Vec::new(), Vec::new());
         loop {
-            if expired(*total) {
+            if self.expired() {
                 return Ok(StopReason::Done);
             }
             let full = src.read_exact_n(metaint, &mut audio);
             // Keep whatever audio arrived, even if the connection then dropped.
-            if !audio.is_empty() {
-                *total += audio.len() as u64;
-                rec.write_audio(&audio).map_err(|e| e.to_string())?;
-                if let Some(r) = relay {
-                    r.broadcast(&audio);
-                }
+            self.audio(&audio)?;
+            if let Some(stop) = self.stopped(full) {
+                return Ok(stop);
             }
-            match full {
-                Ok(true) => {}
-                Ok(false) => return Ok(StopReason::Disconnected(ENDED.into())),
-                Err(e) => return Ok(lost(e, *total)),
+            self.drain_external()?;
+            // The metadata block: a length byte (in 16-byte units), then text.
+            if let Some(stop) = self.stopped(src.read_exact_n(1, &mut meta)) {
+                return Ok(stop);
             }
-            drain_external(ext_meta, cfg, rec, relay)?;
-            let len_byte = match src.read_byte() {
-                Ok(Some(b)) => b,
-                Ok(None) => return Ok(StopReason::Disconnected(ENDED.into())),
-                Err(e) => return Ok(lost(e, *total)),
-            };
-            let meta_len = len_byte as usize * 16;
-            if meta_len > 0 {
-                match src.read_exact_n(meta_len, &mut meta) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(StopReason::Disconnected(ENDED.into())),
-                    Err(e) => return Ok(lost(e, *total)),
+            let len = usize::from(meta[0]) * 16;
+            if len > 0 {
+                if let Some(stop) = self.stopped(src.read_exact_n(len, &mut meta)) {
+                    return Ok(stop);
                 }
-                // ICY metadata — skipped when an external source (-E) is driving.
-                if ext_meta.is_none() {
-                    if let Some(raw) = icy::stream_title_raw(&meta) {
-                        let title = codeset::decode(raw, cfg.codeset_metadata.as_deref());
-                        let title = cfg.rules.apply(&title);
-                        if !title.is_empty() {
-                            if let Some(r) = relay {
-                                r.set_title(&title);
-                            }
-                            rec.on_title(&title).map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
+                self.icy_title(&meta)?;
             }
         }
-    } else {
-        say("(no ICY metadata — recording a single file)");
+    }
+
+    /// The title in an ICY metadata block, unless -E is driving the titles.
+    fn icy_title(&mut self, meta: &[u8]) -> Result<(), String> {
+        if self.ext_meta.is_some() {
+            return Ok(());
+        }
+        let Some(raw) = icy::stream_title_raw(meta) else {
+            return Ok(());
+        };
+        let title = codeset::decode(raw, self.cfg.codeset_metadata.as_deref());
+        let title = self.cfg.rules.apply(&title);
+        if title.is_empty() {
+            return Ok(());
+        }
+        self.title(&title, false)
+    }
+
+    /// No metadata: one file (titles only from -E).
+    fn plain(&mut self, src: &mut Source) -> Result<StopReason, String> {
+        self.say("(no ICY metadata — recording a single file)");
+        let mut audio = Vec::new();
         loop {
-            if expired(*total) {
+            if self.expired() {
                 return Ok(StopReason::Done);
             }
-            match src.read_some(&mut audio) {
-                Ok(true) => {}
-                Ok(false) => return Ok(StopReason::Disconnected(ENDED.into())),
-                Err(e) => return Ok(lost(e, *total)),
+            if let Some(stop) = self.stopped(src.read_some(&mut audio)) {
+                return Ok(stop);
             }
-            *total += audio.len() as u64;
-            rec.write_audio(&audio).map_err(|e| e.to_string())?;
-            if let Some(r) = relay {
-                r.broadcast(&audio);
-            }
-            drain_external(ext_meta, cfg, rec, relay)?;
+            self.audio(&audio)?;
+            self.drain_external()?;
         }
     }
-}
 
-/// Apply any pending titles from the external metadata process (-E).
-fn drain_external(
-    ext_meta: Option<&std::sync::mpsc::Receiver<String>>,
-    cfg: &Config,
-    rec: &mut recorder::Recorder,
-    relay: &Option<relay::Relay>,
-) -> Result<(), String> {
-    if let Some(rx) = ext_meta {
-        while let Ok(t) = rx.try_recv() {
-            let t = cfg.rules.apply(&t);
-            if !t.is_empty() {
-                if let Some(r) = relay {
-                    r.set_title(&t);
+    /// The connection dropped (`why`): try again every few seconds until the
+    /// stream is back (`Some`: the new connection) or the run is over.
+    fn reconnect(&mut self, why: &str) -> Result<Option<(Source, usize)>, String> {
+        self.rec.mark_drop(why);
+        self.say("stream dropped — reconnecting ...");
+        let mut retries = RetryLog::new("reconnect failed");
+        loop {
+            conn::sleep(RECONNECT_WAIT);
+            if self.expired() {
+                return Ok(None);
+            }
+            match http::open_stream(&self.cfg.url, self.cfg) {
+                // The new connection may use a different metadata interval.
+                Ok((body, info)) => {
+                    self.rec.mark_resume().map_err(|e| e.to_string())?;
+                    return Ok(Some((Source::new(body), info.metaint)));
                 }
-                rec.on_title(&t).map_err(|e| e.to_string())?;
+                Err(e) => {
+                    retries.fail(&e);
+                }
             }
         }
     }
-    Ok(())
+
+    /// Finish the files; returns the audio bytes recorded.
+    fn finish(mut self) -> Result<u64, String> {
+        self.rec.finish().map_err(|e| e.to_string())?;
+        Ok(self.total)
+    }
 }
 
 /// Sniff the first bytes of an Ogg body for the FLAC signature (FLAC-in-Ogg).

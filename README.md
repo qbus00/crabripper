@@ -29,11 +29,11 @@ The C streamripper works well, but the Rust port gains:
 | ID3 tags (v2.3 prepended, v1 appended; UTF-16 so Polish survives) | ✅ |
 | Cue sheets for single-file recordings | ✅ |
 | Relay server (`-r`/`-R`/`-z`/`-L`) **with ICY metadata injection** (players show titles) | ✅ |
-| HLS (`.m3u8`): master→variant, poll + concatenate segments | ✅ |
+| HLS (`.m3u8`): master→variant, poll + concatenate segments; fMP4 (`#EXT-X-MAP`) | ✅ |
 | FLAC: native → `.flac`, FLAC-in-Ogg → `.oga`, captured whole | ✅ |
 | **Ogg Opus**: per-track split + `OpusTags` titles (capture; decode via symphonia n/a) | ✅ |
 | `--wav` (decode → 16-bit PCM WAV): mp3 / aac / ogg-vorbis / flac | ✅ |
-| Silence-based splitpoint (`--xs`): mp3, aac | ✅ |
+| Silence-based splitpoint (`--xs-offset`, `--xs-search-window`, `--xs-none`): mp3, aac (`--xs2`, `--xs-padding`, `--xs-silence-length` are accepted but have no effect) | ✅ |
 | Ogg per-track splitting (on Ogg logical-stream boundaries) | ✅ |
 | HLS AES-128 decryption (`#EXT-X-KEY`) | ✅ |
 | Auto-reconnect on stream drop (`-c` to disable) | ✅ |
@@ -50,13 +50,20 @@ Radio Paradise FLAC, HLS) on both macOS and a static Linux build on a Synology N
 
 ## Dependencies — deliberately minimal
 
-Everything (URL/HTTP/ICY/args/output/relay/HLS) is hand-rolled on `std`. Only two
-places take a dependency, where rolling your own would be reckless:
+Everything (URL/HTTP/ICY/args/output/relay/HLS) is hand-rolled on `std`. A
+dependency is taken only where rolling your own would be reckless or where
+`std` has no API; all of them are pure Rust (no C libraries, no build step):
 
-- **TLS:** `rustls` (pure Rust, `ring` backend — no OpenSSL).
+- **TLS:** `rustls` (`ring` backend, no OpenSSL) with `webpki-roots` (the
+  Mozilla root certificates, data only).
 - **Audio decode** (for `--wav` + silence): **[symphonia](https://github.com/pdeljanov/Symphonia)**
-  (pure Rust) for mp3/aac/ogg-vorbis/flac. One crate replaces the C fork's
-  minimp3 + faad2 + libvorbis (three C libraries), with no C build step.
+  for mp3/aac/ogg-vorbis/flac. One crate replaces the C fork's
+  minimp3 + faad2 + libvorbis (three C libraries).
+- **HLS AES-128 decryption:** `aes` + `cbc` (audited RustCrypto crates).
+- **Charset conversion** (`--codeset-*`): `encoding_rs`.
+- **Metadata rulefiles** (`-w`): `regex`.
+- **Interface bind** (`-I`): `socket2`.
+- **Stop signals** (SIGINT/SIGTERM/SIGHUP): `signal-hook`.
 
 ## Install
 
@@ -138,8 +145,20 @@ everything crabripper reads, so it is built to fail safe:
   `X_c2.mp3` (then `X_c3.mp3`, ...); `X.cue` lists every part. A recording
   without drops keeps its plain name. HLS splits the same way when segments
   are lost (skipped after retries, or gone from the playlist during a long
-  outage); a short outage is caught up from the playlist and does not split. When a run stops (`-l`, or Ctrl-C/SIGTERM/SIGHUP), the unfinished
-  last mp3/aac frame is trimmed so files end cleanly.
+  outage); a short outage is caught up from the playlist and does not split.
+  fMP4 HLS parts each start with the initialization section, so every part
+  plays on its own. When a run stops (`-l`, or Ctrl-C/SIGTERM/SIGHUP), the
+  unfinished last mp3/aac frame is trimmed so files end cleanly.
+- **Side files never end a recording**: if `X.mp3` cannot be renamed (on
+  Windows, a file another program has open, e.g. a player, cannot be), it
+  keeps its name and recording goes on in `X_c2.mp3`; if no new part can be
+  created, recording goes on in the current one; a cue sheet that cannot be
+  written is reported and skipped.
+- **Quick retries, quiet logs**: a dropped stream is retried every 2 s, and a
+  stream that is down at the start (with `-l`) at most every 5 s, so little
+  of the show is missed once it is back. A long outage logs its first
+  failure, any change of cause, a reminder every 5 minutes, and how long the
+  stream was gone.
 - **Graceful stop**: the first SIGINT/SIGTERM/SIGHUP ends the run as if `-l`
   had just run out — every stream finishes its files (frame trim, cue sheet,
   `--wav`, last track) and exits 0. A second signal quits immediately. So

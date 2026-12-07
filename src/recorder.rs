@@ -15,7 +15,7 @@
 //! from the finished track's file and carried into the next one.
 
 use crate::cli::{Config, Overwrite, Xs};
-use crate::util::{now_stamp, printable, sanitize, truncate_utf8};
+use crate::util::{fmt_dur, now_stamp, printable, sanitize, truncate_utf8};
 use crate::{cue, decode, frames, id3, split};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -106,7 +106,7 @@ pub struct Recorder {
     show_base: Option<PathBuf>, // the show file's own name, `X.mp3`
     show_part: u32,             // 0 until the first split, then the current part
     cue_done: Vec<(String, Vec<(String, u64)>)>, // finished parts: file name, entries
-    drop_at: Option<(Instant, u64)>, // when, show position (bytes)
+    drop_at: Option<Instant>,
 }
 
 impl Recorder {
@@ -145,6 +145,20 @@ impl Recorder {
         let wav = cfg.wav && matches!(ext, "mp3" | "aac" | "ogg" | "oga" | "flac");
         if cfg.wav && !wav {
             crate::elog!("  ! --wav: cannot decode this stream type; recording as-is");
+        }
+        if (cfg.split_time.is_some() || cfg.split_size.is_some()) && !cfg.no_individual {
+            let why = if no_split {
+                Some("FLAC is recorded whole")
+            } else if ext == "ogg" {
+                Some("Ogg tracks end at the stream's own track boundaries")
+            } else if wav {
+                Some("--wav tracks end at title changes")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                crate::elog!("  ! --split-time/--split-size not used: {why}");
+            }
         }
 
         // Silence-based splitpoint (mp3/aac — frame-contiguous), on by default.
@@ -295,7 +309,7 @@ impl Recorder {
             let sec = pos * 8 / (self.bitrate_kbps as u64 * 1000);
             let t = truncate_utf8(title, MAX_CUE_TITLE).to_string();
             self.cue_entries.push((t, sec));
-            self.write_cue(false)?;
+            self.write_cue(false);
         }
 
         self.ring.clear();
@@ -421,9 +435,10 @@ impl Recorder {
         }
         self.write_track(data)?;
         // --split-time / --split-size: force a new track (not for ogg/wav,
-        // which have their own boundaries).
+        // which have their own boundaries, nor for a whole capture like FLAC,
+        // whose later pieces would have no header).
         let cur_bytes = self.cur.as_ref().map_or(0, |t| t.bytes);
-        if !self.wav && self.ext != "ogg" && self.should_split(cur_bytes) {
+        if !self.no_split && !self.wav && self.ext != "ogg" && self.should_split(cur_bytes) {
             self.roll("", false)?;
         }
         Ok(())
@@ -520,7 +535,8 @@ impl Recorder {
                 wav_from_part(&src, &t.path, &self.ext);
             }
         }
-        self.write_cue(true)
+        self.write_cue(true);
+        Ok(())
     }
 
     fn finalize(&mut self, mut prev: Track) -> io::Result<()> {
@@ -605,25 +621,28 @@ impl Recorder {
     }
 
     /// Rewrite the cue sheet for the single-file show (called as entries are
-    /// added, so it survives an interrupted recording).
-    fn write_cue(&self, announce: bool) -> io::Result<()> {
+    /// added, so it survives an interrupted recording). A sheet that cannot
+    /// be written costs the sheet, never the recording.
+    fn write_cue(&self, announce: bool) {
         if self.no_cue || self.cue_count() == 0 {
-            return Ok(());
+            return;
         }
-        if let (Some(base), Some(show_path)) = (&self.show_base, &self.show_path) {
-            let mut files: Vec<(String, &[(String, u64)])> = self
-                .cue_done
-                .iter()
-                .map(|(f, e)| (f.clone(), e.as_slice()))
-                .collect();
-            files.push((file_name(show_path), &self.cue_entries));
-            let cue_path = base.with_extension("cue");
-            fs::write(&cue_path, cue::render(&files))?;
-            if announce {
-                crate::elog!("[cue] {}", printable(&cue_path.display().to_string()));
-            }
+        let (Some(base), Some(show_path)) = (&self.show_base, &self.show_path) else {
+            return;
+        };
+        let mut files: Vec<(String, &[(String, u64)])> = self
+            .cue_done
+            .iter()
+            .map(|(f, e)| (f.clone(), e.as_slice()))
+            .collect();
+        files.push((file_name(show_path), &self.cue_entries));
+        let cue_path = base.with_extension("cue");
+        let shown = printable(&cue_path.display().to_string());
+        match refuse_symlink(&cue_path).and_then(|()| fs::write(&cue_path, cue::render(&files))) {
+            Ok(()) if announce => crate::elog!("[cue] {shown}"),
+            Ok(()) => {}
+            Err(e) => crate::elog!("  ! cannot write {shown} ({e})"),
         }
-        Ok(())
     }
 
     // ---- crabripper extensions ----
@@ -634,7 +653,7 @@ impl Recorder {
         if self.drop_at.is_some() {
             return;
         }
-        self.drop_at = Some((Instant::now(), self.show_bytes));
+        self.drop_at = Some(Instant::now());
         if let Some(p) = &self.show_path {
             crate::elog!(
                 "  ! connection lost at {} of {} ({})",
@@ -648,14 +667,30 @@ impl Recorder {
     /// Reconnected after a drop: finish the current show part and continue in
     /// the next one (`X.mp3` -> `X_c1.mp3` + `X_c2.mp3`, then `X_c3.mp3`...).
     pub fn mark_resume(&mut self) -> io::Result<()> {
-        let Some((at, _)) = self.drop_at.take() else {
+        let Some(at) = self.drop_at.take() else {
             return Ok(());
         };
+        let gap = fmt_dur(at.elapsed());
+        match self.next_show_part()? {
+            Some((done, next)) => {
+                crate::elog!("  ! stream back after {gap}: {done} -> continuing in {next}");
+            }
+            None => crate::elog!("  ! stream back after {gap}"),
+        }
+        Ok(())
+    }
+
+    /// End the current show part and open the next one. Returns the finished
+    /// and the new part's file names, or `None` if there is no show file or
+    /// the next part cannot be created (recording then goes on in the current
+    /// one). Only a failing write to the current part is an error: trouble
+    /// with the part files is reported, never allowed to end the recording.
+    fn next_show_part(&mut self) -> io::Result<Option<(String, String)>> {
         let (Some(base), Some(cur)) = (self.show_base.clone(), self.show_path.clone()) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(show) = &mut self.show else {
-            return Ok(());
+            return Ok(None);
         };
         // The drop rarely lands on a frame boundary: end the part on a whole frame.
         let cut = if self.mp3like {
@@ -669,30 +704,35 @@ impl Recorder {
         }
         show.flush()?;
         self.tail.clear();
-        let first_split = self.show_part == 0;
-        self.show_part = if first_split { 2 } else { self.show_part + 1 };
-        let next = part_path(&base, self.show_part);
-        // Open the next part, then close the current one (dropping it here)
-        // before renaming: Windows cannot rename an open file.
-        self.show = Some(create_show(&next)?);
-        self.show_path = Some(next.clone());
-        let done = if first_split {
-            let first = part_path(&base, 1);
-            refuse_symlink(&first)?;
-            fs::rename(&cur, &first)?;
-            first
+        let part = if self.show_part == 0 {
+            2
+        } else {
+            self.show_part + 1
+        };
+        let next = part_path(&base, part);
+        // Open the next part, then close the current one (replaced here)
+        // before renaming it: Windows cannot rename an open file.
+        match create_show(&next) {
+            Ok(f) => self.show = Some(f),
+            Err(e) => {
+                crate::elog!(
+                    "  ! cannot create {} ({e}); continuing in {}",
+                    file_name(&next),
+                    file_name(&cur)
+                );
+                return Ok(None);
+            }
+        }
+        let done = if self.show_part == 0 {
+            name_first_part(cur, &base)
         } else {
             cur
         };
+        self.show_part = part;
+        self.show_path = Some(next.clone());
+        self.show_bytes = 0;
         self.cue_done
             .push((file_name(&done), std::mem::take(&mut self.cue_entries)));
-        self.show_bytes = 0;
-        crate::elog!(
-            "  ! stream back after {}: {} -> continuing in {}",
-            fmt_dur(at.elapsed()),
-            file_name(&done),
-            file_name(&next)
-        );
         // The song playing across the drop goes on in the new part.
         if let Some(t) = self.cur.as_ref().filter(|t| !t.title.is_empty()) {
             if self.cue_count() < MAX_CUE_TRACKS {
@@ -700,7 +740,8 @@ impl Recorder {
                 self.cue_entries.push((title, 0));
             }
         }
-        self.write_cue(false)
+        self.write_cue(false);
+        Ok(Some((file_name(&done), file_name(&next))))
     }
 
     /// The stream was down at the scheduled start and came up `late` after it.
@@ -960,6 +1001,25 @@ fn apply_pattern(pattern: &str, title: &str, seqno: u32) -> String {
     sanitize(&out)
 }
 
+/// Rename a split recording's first part, `X.mp3` -> `X_c1.mp3`, and return
+/// its name. If that fails (Windows cannot rename a file another program has
+/// open, e.g. a player), the part keeps its name: reported, never worth
+/// ending the recording over.
+pub(crate) fn name_first_part(cur: PathBuf, base: &Path) -> PathBuf {
+    let first = part_path(base, 1);
+    match refuse_symlink(&first).and_then(|()| fs::rename(&cur, &first)) {
+        Ok(()) => first,
+        Err(e) => {
+            crate::elog!(
+                "  ! cannot rename {} to {} ({e}); it keeps its name",
+                file_name(&cur),
+                file_name(&first)
+            );
+            cur
+        }
+    }
+}
+
 /// `X.mp3` -> `X_c<n>.mp3`: part `n` of a show split by connection drops.
 pub(crate) fn part_path(base: &Path, n: u32) -> PathBuf {
     let stem = base
@@ -985,16 +1045,6 @@ pub(crate) fn file_name(p: &Path) -> String {
 fn fmt_hms(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
-}
-
-/// A gap length: `12s`, `3m05s`, `1h02m03s`.
-fn fmt_dur(d: Duration) -> String {
-    let s = d.as_secs();
-    match (s / 3600, s % 3600 / 60, s % 60) {
-        (0, 0, s) => format!("{s}s"),
-        (0, m, s) => format!("{m}m{s:02}s"),
-        (h, m, s) => format!("{h}h{m:02}m{s:02}s"),
-    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1239,99 @@ mod tests {
         assert_eq!(cue.matches("TRACK ").count(), 4, "{cue}"); // One, One cont., Two, Two cont.
         assert!(cue.contains("TRACK 04 AUDIO\n    TITLE \"Two\""), "{cue}");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A length of `MP3` that ends on a frame boundary (nothing to trim).
+    fn whole_frames() -> usize {
+        let (pos, len) = frames::frames(MP3, "mp3")[10];
+        pos + len
+    }
+
+    fn show_only(dir: &Path) -> Config {
+        Config {
+            single_file: true,
+            single_file_name: Some("Show".into()),
+            no_individual: true,
+            ..cfg(dir)
+        }
+    }
+
+    /// `X_c1` cannot be made (here a symlink sits on the name; on Windows,
+    /// a player holding `X.mp3` open): the first part keeps its name and the
+    /// recording goes on in `X_c2`.
+    #[cfg(unix)]
+    #[test]
+    fn failed_rename_keeps_recording() {
+        let dir = tmpdir("norename");
+        std::os::unix::fs::symlink("elsewhere", dir.join("Show_c1.mp3")).unwrap();
+        let mut r = Recorder::new(&show_only(&dir), "s", "mp3", 64, false).unwrap();
+        let n = whole_frames();
+        r.on_title("A - One").unwrap();
+        r.write_audio(&MP3[..n]).unwrap();
+        r.mark_drop("reset");
+        r.mark_resume().unwrap();
+        r.write_audio(&MP3[..n]).unwrap();
+        r.finish().unwrap();
+        let size = |p: &str| fs::metadata(dir.join(p)).unwrap().len() as usize;
+        assert_eq!((size("Show.mp3"), size("Show_c2.mp3")), (n, n));
+        let cue = fs::read_to_string(dir.join("Show.cue")).unwrap();
+        assert!(cue.contains("FILE \"Show.mp3\" MP3"), "{cue}");
+        assert!(cue.contains("FILE \"Show_c2.mp3\" MP3"), "{cue}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The next part cannot be created at all: no split, the recording goes
+    /// on in the current file.
+    #[test]
+    fn uncreatable_part_keeps_recording() {
+        let dir = tmpdir("nopart");
+        fs::create_dir(dir.join("Show_c2.mp3")).unwrap(); // in the way
+        let mut r = Recorder::new(&show_only(&dir), "s", "mp3", 64, false).unwrap();
+        let n = whole_frames();
+        r.write_audio(&MP3[..n]).unwrap();
+        r.mark_drop("reset");
+        r.mark_resume().unwrap();
+        r.write_audio(&MP3[..n]).unwrap();
+        r.finish().unwrap();
+        let size = fs::metadata(dir.join("Show.mp3")).unwrap().len() as usize;
+        assert_eq!(size, 2 * n);
+        assert!(!dir.join("Show_c1.mp3").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// --split-size never cuts a FLAC capture: later pieces would have no
+    /// header and not play.
+    #[test]
+    fn forced_split_skips_whole_captures() {
+        let dir = tmpdir("flacsplit");
+        let c = Config {
+            split_size: Some(1),
+            ..cfg(&dir)
+        };
+        let mut r = Recorder::new(&c, "s", "flac", 1000, true).unwrap();
+        r.on_title("A - B").unwrap();
+        let mb = vec![0u8; 1024 * 1024];
+        for _ in 0..3 {
+            r.write_audio(&mb).unwrap();
+        }
+        r.finish().unwrap();
+        assert_eq!(files(&dir.join("incomplete")), ["A - B.flac"]);
+        // the same on an mp3 stream does split
+        let dir2 = tmpdir("mp3split");
+        let c = Config {
+            split_size: Some(1),
+            no_id3: true,
+            ..cfg(&dir2)
+        };
+        let mut r = Recorder::new(&c, "s", "mp3", 128, false).unwrap();
+        r.on_title("A - B").unwrap();
+        for _ in 0..3 {
+            r.write_audio(&mb).unwrap();
+        }
+        r.finish().unwrap();
+        assert!(files(&dir2.join("incomplete")).len() > 1);
+        fs::remove_dir_all(&dir).ok();
+        fs::remove_dir_all(&dir2).ok();
     }
 
     #[test]

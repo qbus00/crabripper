@@ -64,7 +64,7 @@ pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, Strin
         let get = |name: &str| header(&headers, name);
         if (300..400).contains(&code) {
             if let Some(loc) = get("location") {
-                current = follow(&loc, &u, cfg)?;
+                current = follow(&loc, &current, &u, cfg)?;
                 continue;
             }
             return Err(format!("redirect ({code}) without Location"));
@@ -157,7 +157,7 @@ pub fn open_stream(url_str: &str, cfg: &Config) -> Result<(Body, StreamInfo), St
 
         if (300..400).contains(&code) {
             if let Some(loc) = get("location") {
-                current = follow(&loc, &u, cfg)?;
+                current = follow(&loc, &current, &u, cfg)?;
                 continue;
             }
             return Err(format!("redirect ({code}) without a Location header"));
@@ -205,10 +205,10 @@ fn header_budget(timeout: Duration) -> Duration {
     (timeout * 4).max(Duration::from_secs(30))
 }
 
-/// Resolve a redirect, refusing an https -> http downgrade unless certificate
-/// checks were explicitly disabled.
-fn follow(location: &str, from: &url::Url, cfg: &Config) -> Result<String, String> {
-    let next = resolve_redirect(location, from);
+/// Resolve a redirect from `current`, refusing an https -> http downgrade
+/// unless certificate checks were explicitly disabled.
+fn follow(location: &str, current: &str, from: &url::Url, cfg: &Config) -> Result<String, String> {
+    let next = url::join(current, location);
     if from.tls && cfg.ssl_verify && next.to_ascii_lowercase().starts_with("http://") {
         return Err(format!(
             "refusing redirect from https to plain http ({}); use --no-ssl-verify to allow",
@@ -364,24 +364,6 @@ fn status_code(status: &str) -> u16 {
         .split_whitespace()
         .find_map(|t| t.parse::<u16>().ok())
         .unwrap_or(0)
-}
-
-fn resolve_redirect(location: &str, base: &url::Url) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        location.to_string()
-    } else if let Some(rest) = location.strip_prefix('/') {
-        format!("{}://{}:{}/{}", base.scheme, base.host, base.port, rest)
-    } else {
-        // relative to the base path's directory
-        let dir = match base.path.rfind('/') {
-            Some(i) => &base.path[..=i],
-            None => "/",
-        };
-        format!(
-            "{}://{}:{}{}{}",
-            base.scheme, base.host, base.port, dir, location
-        )
-    }
 }
 
 /// Read status line + headers; return any body bytes past the `\r\n\r\n`.

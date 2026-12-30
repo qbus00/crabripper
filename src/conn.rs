@@ -150,9 +150,10 @@ pub fn stop_requested() -> bool {
     STOP.load(Ordering::SeqCst)
 }
 
-/// Sleep for `d`, waking early if a stop is requested.
+/// Sleep for `d`, waking early at the end of the run or if a stop is requested.
 pub fn sleep(d: Duration) {
     let end = Instant::now() + d;
+    let end = DEADLINE.get().map_or(end, |&deadline| end.min(deadline));
     while !stop_requested() {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {

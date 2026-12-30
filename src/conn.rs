@@ -7,7 +7,7 @@
 //! or self-signed certs.
 
 use crate::url::Url;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
@@ -19,7 +19,51 @@ use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
-type TlsStream = StreamOwned<ClientConnection, TcpStream>;
+type TlsStream = StreamOwned<ClientConnection, TlsSocket>;
+
+/// The socket under TLS. rustls asks for a few KB at a time; this reads all
+/// that has arrived at once.
+struct TlsSocket {
+    tcp: BufReader<TcpStream>,
+    /// Whether to wait for the network when everything read has been used.
+    wait: bool,
+}
+const TLS_BUFFER: usize = 256 * 1024;
+
+/// Read from a TLS stream: one record, waiting for it if need be, then those
+/// that have arrived with it.
+fn read_tls(s: &mut TlsStream, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = s.read(buf)?;
+    s.sock.wait = false;
+    while n > 0 && n < buf.len() {
+        match s.read(&mut buf[n..]) {
+            Ok(more) if more > 0 => n += more,
+            // No whole record left, or the end or an error, which rustls
+            // reports again at the next read: hand over the data first.
+            _ => break,
+        }
+    }
+    s.sock.wait = true;
+    Ok(n)
+}
+
+impl Read for TlsSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.wait && self.tcp.buffer().is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for TlsSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.get_mut().write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.get_mut().flush()
+    }
+}
 
 enum Inner {
     Plain(TcpStream),
@@ -37,7 +81,7 @@ impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.inner {
             Inner::Plain(s) => s.read(buf),
-            Inner::Tls(s) => s.read(buf),
+            Inner::Tls(s) => read_tls(s, buf),
         }
     }
 }
@@ -332,6 +376,10 @@ pub fn connect(url: &Url, timeout: Duration, bind: Option<&str>, verify: bool) -
     let server_name = ServerName::try_from(url.host.clone())
         .map_err(|_| other(format!("invalid TLS server name: {}", url.host)))?;
     let client = ClientConnection::new(Arc::new(config), server_name).map_err(other)?;
+    let tcp = TlsSocket {
+        tcp: BufReader::with_capacity(TLS_BUFFER, tcp),
+        wait: true,
+    };
     Ok(Conn {
         inner: Inner::Tls(Box::new(StreamOwned::new(client, tcp))),
         _watch: watch,

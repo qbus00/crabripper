@@ -356,6 +356,10 @@ enum StopReason {
 
 const ENDED: &str = "stream ended by the server";
 
+/// How much audio without metadata to handle at a time: -M and --split-size
+/// stop and cut between pieces.
+const PIECE: usize = 16 * 1024;
+
 /// One stream's recording, across however many connections it takes: what
 /// the ripping loops share. Network errors end a connection (and trigger a
 /// reconnect); only local errors (disk) are fatal.
@@ -450,28 +454,57 @@ impl Rip<'_> {
         metaint: usize,
         ext: &str,
     ) -> Result<StopReason, String> {
-        if ext == "ogg" {
+        let stop = if ext == "ogg" {
             self.ogg(src)
         } else if metaint > 0 {
             self.icy(src, metaint)
         } else {
             self.plain(src)
+        }?;
+        self.flush()?; // it may be long until the stream is back
+        Ok(stop)
+    }
+
+    /// Get the audio recorded so far into the files. The loops below do this
+    /// whenever they are about to wait for the network, so audio is held back
+    /// only while there is more to add to it.
+    fn flush(&mut self) -> Result<(), String> {
+        self.rec.flush().map_err(|e| e.to_string())
+    }
+
+    /// The next `n` bytes of `src`, or fewer with the reason why.
+    fn block<'s>(
+        &mut self,
+        src: &'s mut Source,
+        n: usize,
+    ) -> Result<(&'s [u8], io::Result<bool>), String> {
+        if src.buffered() < n {
+            self.flush()?;
         }
+        Ok(src.block(n))
+    }
+
+    /// The next bytes of `src`, whatever there is.
+    fn some<'s>(&mut self, src: &'s mut Source) -> Result<(&'s [u8], io::Result<bool>), String> {
+        if src.buffered() == 0 {
+            self.flush()?;
+        }
+        Ok(src.some(PIECE))
     }
 
     /// Ogg: split on logical-stream boundaries, titles from the stream itself.
     fn ogg(&mut self, src: &mut Source) -> Result<StopReason, String> {
         self.say("(ogg — splitting on logical-stream boundaries)");
         let mut splitter = ogg::OggSplitter::new();
-        let mut buf = Vec::new();
         loop {
             if self.expired() {
                 return Ok(StopReason::Done);
             }
-            if let Some(stop) = self.stopped(src.read_some(&mut buf)) {
+            let (data, any) = self.some(src)?;
+            if let Some(stop) = self.stopped(any) {
                 return Ok(stop);
             }
-            for ev in splitter.push(&buf) {
+            for ev in splitter.push(data) {
                 if let Some(title) = &ev.title {
                     self.title(title, true)?;
                 }
@@ -482,28 +515,29 @@ impl Rip<'_> {
 
     /// ICY: `metaint` audio bytes, then a metadata block, repeated.
     fn icy(&mut self, src: &mut Source, metaint: usize) -> Result<StopReason, String> {
-        let (mut audio, mut meta) = (Vec::new(), Vec::new());
         loop {
             if self.expired() {
                 return Ok(StopReason::Done);
             }
-            let full = src.read_exact_n(metaint, &mut audio);
+            let (audio, full) = self.block(src, metaint)?;
             // Keep whatever audio arrived, even if the connection then dropped.
-            self.audio(&audio)?;
+            self.audio(audio)?;
             if let Some(stop) = self.stopped(full) {
                 return Ok(stop);
             }
             self.drain_external()?;
             // The metadata block: a length byte (in 16-byte units), then text.
-            if let Some(stop) = self.stopped(src.read_exact_n(1, &mut meta)) {
+            let (units, full) = self.block(src, 1)?;
+            if let Some(stop) = self.stopped(full) {
                 return Ok(stop);
             }
-            let len = usize::from(meta[0]) * 16;
+            let len = usize::from(units[0]) * 16;
             if len > 0 {
-                if let Some(stop) = self.stopped(src.read_exact_n(len, &mut meta)) {
+                let (meta, full) = self.block(src, len)?;
+                if let Some(stop) = self.stopped(full) {
                     return Ok(stop);
                 }
-                self.icy_title(&meta)?;
+                self.icy_title(meta)?;
             }
         }
     }
@@ -527,15 +561,15 @@ impl Rip<'_> {
     /// No metadata: one file (titles only from -E).
     fn plain(&mut self, src: &mut Source) -> Result<StopReason, String> {
         self.say("(no ICY metadata — recording a single file)");
-        let mut audio = Vec::new();
         loop {
             if self.expired() {
                 return Ok(StopReason::Done);
             }
-            if let Some(stop) = self.stopped(src.read_some(&mut audio)) {
+            let (audio, any) = self.some(src)?;
+            if let Some(stop) = self.stopped(any) {
                 return Ok(stop);
             }
-            self.audio(&audio)?;
+            self.audio(audio)?;
             self.drain_external()?;
         }
     }

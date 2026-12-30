@@ -19,7 +19,7 @@ use crate::util::{fmt_dur, now_stamp, printable, sanitize, truncate_utf8};
 use crate::{cue, decode, frames, id3, split};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,11 +39,26 @@ const MAX_CUE_TITLE: usize = 255;
 /// the largest mp3/ADTS frame).
 const TAIL_MAX: usize = 32 * 1024;
 
+/// An audio file being written. Pieces are gathered into larger writes until
+/// `Recorder::flush`, which is due before every wait for more audio.
+type Out = BufWriter<File>;
+const OUT_SIZE: usize = 256 * 1024;
+
+fn out(f: File) -> Out {
+    BufWriter::with_capacity(OUT_SIZE, f)
+}
+
+/// Write what was gathered, then cut the file to `len` bytes.
+fn cut_to(f: &mut Out, len: u64) -> io::Result<()> {
+    f.flush()?;
+    f.get_ref().set_len(len)
+}
+
 struct Track {
     title: String,
     path: PathBuf,        // in incomplete/ (the .wav path in --wav mode)
     src: Option<PathBuf>, // --wav: encoded bytes on disk, decoded at finalize
-    file: Option<File>,
+    file: Option<Out>,
     proper_start: bool,
     bytes: u64, // bytes in `file` (tag + audio)
     audio: u64, // stream bytes in `file` (no tags)
@@ -76,7 +91,7 @@ pub struct Recorder {
     split_size: Option<u64>,
     cur_start: Instant,
 
-    show: Option<File>,
+    show: Option<Out>,
     show_path: Option<PathBuf>,
     show_bytes: u64,
     bitrate_kbps: u32,
@@ -375,7 +390,7 @@ impl Recorder {
         &self,
         title: &str,
         base: &str,
-    ) -> io::Result<(PathBuf, File, Option<PathBuf>, u64)> {
+    ) -> io::Result<(PathBuf, Out, Option<PathBuf>, u64)> {
         let path = self.dedup_path(self.incomplete.join(component(
             base,
             self.track_ext(),
@@ -409,6 +424,18 @@ impl Recorder {
             || (self.wav && fs::symlink_metadata(self.part_path(p)).is_ok())
     }
 
+    /// Write the audio gathered so far to the files.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if let Some(show) = &mut self.show {
+            show.flush()?;
+        }
+        if let Some(f) = self.cur.as_mut().and_then(|t| t.file.as_mut()) {
+            f.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Record a piece of audio. It is in the files after the next `flush`.
     pub fn write_audio(&mut self, data: &[u8]) -> io::Result<()> {
         if self.mp3like {
             self.tail.extend_from_slice(data);
@@ -479,8 +506,9 @@ impl Recorder {
             split::find_split(&self.ring, boundary, self.xs_pre, self.xs_post, &self.ext).min(len);
         let carry = self.ring[cut..].to_vec();
         if !carry.is_empty() {
-            let keep = f.metadata()?.len().saturating_sub(carry.len() as u64);
-            f.set_len(keep)?;
+            f.flush()?;
+            let keep = (f.get_ref().metadata()?.len()).saturating_sub(carry.len() as u64);
+            cut_to(f, keep)?;
             f.seek(SeekFrom::End(0))?;
             if let Some(t) = &mut self.cur {
                 t.bytes = keep;
@@ -515,13 +543,13 @@ impl Recorder {
         if cut > 0 {
             if let Some(show) = &mut self.show {
                 self.show_bytes -= cut; // the tail is part of what it holds
-                show.set_len(self.show_bytes)?;
+                cut_to(show, self.show_bytes)?;
             }
             if let Some(t) = self.cur.as_mut().filter(|t| t.audio >= cut) {
                 if let Some(f) = &mut t.file {
                     t.bytes -= cut;
                     t.audio -= cut;
-                    f.set_len(t.bytes)?;
+                    cut_to(f, t.bytes)?;
                 }
             }
         }
@@ -540,6 +568,9 @@ impl Recorder {
     }
 
     fn finalize(&mut self, mut prev: Track) -> io::Result<()> {
+        if let Some(f) = &mut prev.file {
+            f.flush()?;
+        }
         if let Some(src) = prev.src.take() {
             drop(prev.file.take());
             match wav_from_part(&src, &prev.path, &self.ext) {
@@ -551,6 +582,7 @@ impl Recorder {
             if let Some(f) = &mut prev.file {
                 let (artist, song) = id3::split_artist_title(&prev.title);
                 f.write_all(&id3::id3v1(artist, song, self.codeset_id3.as_deref()))?;
+                f.flush()?;
             }
         }
         drop(prev.file.take()); // close the incomplete file
@@ -700,7 +732,7 @@ impl Recorder {
         };
         if cut > 0 {
             self.show_bytes -= cut;
-            show.set_len(self.show_bytes)?;
+            cut_to(show, self.show_bytes)?;
         }
         show.flush()?;
         self.tail.clear();
@@ -798,13 +830,14 @@ impl Recorder {
 
     /// Create a track file in incomplete/: never follow a symlink. Without -T
     /// the name was de-duplicated, so require it to be new (atomic O_EXCL).
-    fn open_track(&self, path: &Path) -> io::Result<File> {
+    fn open_track(&self, path: &Path) -> io::Result<Out> {
         if self.truncate_dup {
             refuse_symlink(path)?;
             File::create(path)
         } else {
             OpenOptions::new().write(true).create_new(true).open(path)
         }
+        .map(out)
     }
 
     /// --split-time / --split-size: has the current track hit a forced boundary?
@@ -899,9 +932,9 @@ pub(crate) fn refuse_symlink(path: &Path) -> io::Result<()> {
 }
 
 /// The single-file show is overwritten if it exists, but never via a symlink.
-fn create_show(path: &Path) -> io::Result<File> {
+fn create_show(path: &Path) -> io::Result<Out> {
     refuse_symlink(path)?;
-    File::create(path)
+    File::create(path).map(out)
 }
 
 /// Does `name` already end with `.<ext>` (case-insensitive)? Used to avoid
@@ -1128,7 +1161,7 @@ mod tests {
     }
 
     /// The silence cut moves audio between tracks but never loses or
-    /// duplicates any of it, and every byte is on disk without finish().
+    /// duplicates any of it, and every byte is on disk after a flush().
     #[test]
     fn silence_cut_conserves_audio() {
         let dir = tmpdir("cut");
@@ -1142,7 +1175,7 @@ mod tests {
             r.write_audio(chunk).unwrap();
             fed += chunk.len();
         }
-        // no finish(): data must already be on disk
+        r.flush().unwrap(); // no finish(): data must already be on disk
         let total: u64 = [dir.clone(), dir.join("incomplete")]
             .iter()
             .flat_map(|d| fs::read_dir(d).unwrap())

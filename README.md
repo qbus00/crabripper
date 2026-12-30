@@ -146,6 +146,8 @@ everything crabripper reads, so it is built to fail safe:
   without drops keeps its plain name. HLS splits the same way when segments
   are lost (skipped after retries, or gone from the playlist during a long
   outage); a short outage is caught up from the playlist and does not split.
+  A playlist address that stops working is looked up again from the one you
+  gave, and an old copy of a playlist or an error page in its place is ignored.
   fMP4 HLS parts each start with the initialization section, so every part
   plays on its own. When a run stops (`-l`, or Ctrl-C/SIGTERM/SIGHUP), the
   unfinished last mp3/aac frame is trimmed so files end cleanly.

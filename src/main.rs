@@ -224,7 +224,8 @@ fn run(cfg: &Config, start: Instant, deadline: Option<Instant>) -> Result<(), St
     if info.is_hls {
         say("HLS (.m3u8) stream detected");
         drop(body); // the HLS ripper re-fetches the playlist as a whole body
-        return hls::rip(&info.final_url, cfg, deadline);
+                    // From the original address: what it redirects to may stop working.
+        return hls::rip(&cfg.url, cfg, deadline);
     }
 
     say(&format!(

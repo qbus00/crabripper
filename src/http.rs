@@ -33,6 +33,19 @@ pub struct Fetch {
     pub url: String,
 }
 
+/// Why a one-shot GET failed.
+pub struct FetchError {
+    pub why: String,
+    /// The server's answer, if it gave one other than 200.
+    pub status: Option<u16>,
+}
+
+impl From<String> for FetchError {
+    fn from(why: String) -> Self {
+        FetchError { why, status: None }
+    }
+}
+
 /// The response body as a byte stream: bytes read along with the headers,
 /// then the socket — de-chunked if the server used chunked encoding.
 pub type Body = Box<dyn Read + Send>;
@@ -41,7 +54,7 @@ pub type Body = Box<dyn Read + Send>;
 /// redirects. Honours `Content-Length` (servers often keep the connection open
 /// regardless), and enforces `limits`. For playlists and media segments, not
 /// for continuous streams.
-pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, String> {
+pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, FetchError> {
     let timeout = Duration::from_secs(cfg.timeout);
     let started = Instant::now();
     let mut current = url_str.to_string();
@@ -67,10 +80,13 @@ pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, Strin
                 current = follow(&loc, &current, &u, cfg)?;
                 continue;
             }
-            return Err(format!("redirect ({code}) without Location"));
+            return Err(format!("redirect ({code}) without Location").into());
         }
         if code != 200 {
-            return Err(format!("GET {} -> {status:?}", printable(&current)));
+            return Err(FetchError {
+                why: format!("GET {} -> {status:?}", printable(&current)),
+                status: Some(code),
+            });
         }
         let chunked = is_chunked(&headers)?;
         let content_len: Option<usize> = if chunked {
@@ -83,7 +99,8 @@ pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, Strin
                 "response too large ({} bytes, limit {})",
                 content_len.unwrap_or(0),
                 limits.max_bytes
-            ));
+            )
+            .into());
         }
         // Without a length, read to EOF but stop one byte past the limit so an
         // oversized body is detected rather than silently truncated.
@@ -93,24 +110,26 @@ pub fn fetch(url_str: &str, cfg: &Config, limits: Limits) -> Result<Fetch, Strin
         let mut buf = [0u8; 16384];
         while body.len() < want {
             if started.elapsed() > limits.max_time {
-                return Err(format!("fetch timed out after {:?}", limits.max_time));
+                return Err(format!("fetch timed out after {:?}", limits.max_time).into());
             }
             let room = (want - body.len()).min(buf.len());
             match r.read(&mut buf[..room]) {
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&buf[..n]),
-                Err(e) => return Err(net_err(&e)),
+                Err(e) => return Err(net_err(&e).into()),
             }
         }
         if content_len.is_none() && body.len() > limits.max_bytes {
-            return Err(format!("response exceeds {} bytes", limits.max_bytes));
+            return Err(format!("response exceeds {} bytes", limits.max_bytes).into());
         }
         if content_len.is_some_and(|n| body.len() < n) {
-            return Err("connection closed before the full body arrived".to_string());
+            return Err("connection closed before the full body arrived"
+                .to_string()
+                .into());
         }
         return Ok(Fetch { body, url: current });
     }
-    Err("too many redirects".to_string())
+    Err("too many redirects".to_string().into())
 }
 
 pub struct StreamInfo {
